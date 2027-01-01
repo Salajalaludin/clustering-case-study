@@ -12,6 +12,8 @@ output:
     theme: cosmo
 ---
 
+> **Draf lama.** Analisis ini memakai data yang titik desimalnya hilang dan menilai model di data yang juga dipakai memilih threshold. Gunakan `realselesai.rmd` untuk versi yang sudah diperbaiki. Menjalankan draf ini akan menimpa `Hasil_Prediksi_Dataset_B.csv` dengan prediksi versi lama.
+
 # Input Data
 
 ```{r}
