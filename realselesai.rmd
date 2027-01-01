@@ -19,14 +19,24 @@ output:
 library(caret)
 library(randomForest)
 library(e1071)
-library(MLmetrics)
 library(nnet)
+source("pulihkan_desimal.R")
 ```
 
 # Input Data
+
+Di file CSV, titik desimal pada `emp.var.rate`, `cons.price.idx`, `cons.conf.idx`, dan `nr.employed` hilang (misalnya 93.2 tersimpan sebagai `932` dan 93.994 sebagai `93994`). `baca_data_bank()` memulihkannya saat data dibaca; rinciannya ada di `pulihkan_desimal.R`.
+
 ```{r}
-dataset_A <- read.csv("dataset_A.csv", stringsAsFactors = FALSE)
-dataset_B <- read.csv("dataset_B.csv", stringsAsFactors = FALSE)
+dataset_A <- baca_data_bank("dataset_A.csv")
+dataset_B <- baca_data_bank("dataset_B.csv")
+# Tahun hanya dipakai untuk memeriksa data, bukan sebagai fitur model ini.
+dataset_A$year <- NULL
+dataset_B$year <- NULL
+
+fitur_awal <- setdiff(names(dataset_B), "y")
+baris_beririsan <- sum(do.call(paste, c(dataset_B[fitur_awal], sep = "|")) %in%
+                         do.call(paste, c(dataset_A[fitur_awal], sep = "|")))
 cat("Dimensi Dataset A:", dim(dataset_A), "\n")
 cat("Dimensi Dataset B:", dim(dataset_B), "\n")
 ```
@@ -66,51 +76,41 @@ print(unknown_B[unknown_B > 0])
 print(summary(dataset_A[, sapply(dataset_A, is.numeric)]))
 ```
 
+# Split Data
+
+Data dibagi sebelum preprocessing: latih 60%, validasi 20% (memilih threshold dan model), dan uji 20% (dinilai sekali di akhir).
+
+```{r}
+set.seed(123)
+idx_latih <- as.vector(createDataPartition(dataset_A$y, p = 0.6, list = FALSE))
+idx_sisa  <- setdiff(seq_len(nrow(dataset_A)), idx_latih)
+idx_val   <- idx_sisa[as.vector(createDataPartition(dataset_A$y[idx_sisa], p = 0.5, list = FALSE))]
+idx_uji   <- setdiff(idx_sisa, idx_val)
+
+cat("Latih:", length(idx_latih), "| Validasi:", length(idx_val), "| Uji:", length(idx_uji), "\n")
+```
+
 # Preprocessing Data
 
 ## Handling Missing Values
+
+Nilai `unknown` diganti dengan modus yang dihitung **hanya dari data latih**, lalu modus yang sama dipakai untuk data validasi, data uji, dan Dataset B.
+
 ```{r}
-# Identifikasi kolom karakter
-char_cols_A <- names(dataset_A)[sapply(dataset_A, is.character)]
-char_cols_B <- names(dataset_B)[sapply(dataset_B, is.character)]
-
-# Ganti "unknown" ke NA hanya di kolom karakter
-for (col in char_cols_A) {
-  dataset_A[[col]][dataset_A[[col]] == "unknown"] <- NA
-}
-for (col in char_cols_B) {
-  dataset_B[[col]][dataset_B[[col]] == "unknown"] <- NA
-}
-
-# Verifikasi
-cat("NA di kolom numerik Dataset A  :", sum(is.na(dataset_A[, sapply(dataset_A, is.numeric)])), "\n")
-cat("NA di kolom kategorik Dataset A:", sum(is.na(dataset_A[, sapply(dataset_A, is.character)])), "\n")
-# Fungsi modus
 get_mode <- function(x) {
-  x  <- na.omit(x)
   ux <- unique(x)
   ux[which.max(tabulate(match(x, ux)))]
 }
 
-# Imputasi NA dengan modus dari DATASET A (anti data leakage)
-modus_A <- list()
-for (col in char_cols_A) {
-  if (any(is.na(dataset_A[[col]]))) {
-    modus_A[[col]] <- get_mode(dataset_A[[col]])
-    dataset_A[[col]][is.na(dataset_A[[col]])] <- modus_A[[col]]
-  }
+char_cols <- setdiff(names(dataset_A)[sapply(dataset_A, is.character)], "y")
+for (col in char_cols) {
+  latih <- dataset_A[[col]][idx_latih]
+  modus <- get_mode(latih[latih != "unknown"])
+  dataset_A[[col]][dataset_A[[col]] == "unknown"] <- modus
+  dataset_B[[col]][dataset_B[[col]] == "unknown"] <- modus
 }
 
-# Terapkan modus DATASET A ke DATASET B
-for (col in char_cols_B) {
-  if (any(is.na(dataset_B[[col]]))) {
-    val_impute <- if (!is.null(modus_A[[col]])) modus_A[[col]] else get_mode(dataset_B[[col]])
-    dataset_B[[col]][is.na(dataset_B[[col]])] <- val_impute
-  }
-}
-
-cat("\nNA tersisa setelah imputasi (Dataset A):", sum(is.na(dataset_A)), "\n")
-cat("NA tersisa setelah imputasi (Dataset B):", sum(is.na(dataset_B)), "\n")
+cat("'unknown' tersisa (A):", sum(dataset_A == "unknown"), "| (B):", sum(dataset_B == "unknown"), "\n")
 ```
 
 ## Feature Engineering
@@ -158,22 +158,17 @@ cat("Preprocessing selesai.\n")
 str(dataset_A)
 ```
 
-# Split Data & Imbalance Handling
+# Imbalance Handling
 ```{r}
-set.seed(123)
-trainIndex <- createDataPartition(dataset_A$y, p = 0.8, list = FALSE)
-data_train <- dataset_A[ trainIndex, ]
-data_val   <- dataset_A[-trainIndex, ]
+data_train <- dataset_A[idx_latih, ]
+data_val   <- dataset_A[idx_val, ]
+data_uji   <- dataset_A[idx_uji, ]
 
-cat("Ukuran data train   :", nrow(data_train), "\n")
-cat("Ukuran data validasi:", nrow(data_val),   "\n")
-cat("\nProporsi kelas (data train asli):\n")
+cat("Proporsi kelas (data latih):\n")
 print(round(prop.table(table(data_train$y)), 4))
 ```
 
-**Catatan penanganan class imbalance:** Setelah mengevaluasi tiga pendekatan 
-  
-  downsampling (50/50), class weight terbalik, dan tanpa resampling, ditemukan bahwa model Random Forest yang dilatih pada distribusi data **asli (88/12)** menghasilkan F1-Score tertinggi dan distribusi prediksi yang paling dapat dipertanggungjawabkan. Downsampling dan class weight justru mendistorsi probabilitas output model secara signifikan.
+Model dilatih pada distribusi kelas asli, tanpa resampling. Ketidakseimbangan kelas ditangani lewat pemilihan threshold di data validasi.
 
 # Scaling Data
 ```{r}
@@ -192,9 +187,10 @@ scale_df <- function(df, scaler, num_cols) {
 
 train_sc <- scale_df(data_train, scaler_final, numeric_cols)
 val_sc   <- scale_df(data_val,   scaler_final, numeric_cols)
+uji_sc   <- scale_df(data_uji,   scaler_final, numeric_cols)
 test_sc  <- scale_df(dataset_B,  scaler_final, numeric_cols)
 
-cat("Scaling selesai diterapkan pada Train, Validasi, dan Dataset B.\n")
+cat("Scaling selesai diterapkan pada data latih, validasi, uji, dan Dataset B.\n")
 cat("Contoh statistik setelah scaling (train):\n")
 print(summary(train_sc[, numeric_cols]))
 ```
@@ -249,108 +245,78 @@ print(model_ann)
 
 # Evaluasi Model
 
-## Evaluasi Default (Threshold 0.5)
+## Pemilihan Threshold dan Model (Data Validasi)
+
+Threshold tiap model dipilih dengan memaksimalkan F1 di data validasi. Model dengan F1 validasi tertinggi menjadi model terpilih.
+
 ```{r}
-# Fungsi helper evaluasi
-eval_model <- function(pred, actual, nama) {
-  pred <- factor(pred, levels = levels(actual))
-  cm   <- confusionMatrix(pred, actual, positive = "yes")
-  f1   <- F1_Score(y_pred = pred, y_true = actual, positive = "yes")
-  data.frame(
-    Model     = nama,
-    Accuracy  = round(cm$overall["Accuracy"],       4),
-    Precision = round(cm$byClass["Pos Pred Value"], 4),
-    Recall    = round(cm$byClass["Sensitivity"],    4),
-    F1_Score  = round(f1, 4),
-    row.names = NULL
-  )
+prediksi_prob <- list(
+  "Random Forest" = function(d) predict(model_rf, newdata = d, type = "prob")[, "yes"],
+  "SVM" = function(d) attr(predict(model_svm, newdata = d, probability = TRUE), "probabilities")[, "yes"],
+  "ANN" = function(d) as.numeric(predict(model_ann, newdata = d, type = "raw"))
+)
+prob_val <- lapply(prediksi_prob, function(f) f(val_sc))
+prob_uji <- lapply(prediksi_prob, function(f) f(uji_sc))
+
+hitung_f1 <- function(pred_yes, aktual_yes) {
+  2 * sum(pred_yes & aktual_yes) / (sum(pred_yes) + sum(aktual_yes))
+}
+# Peluang nasabah "yes" mendapat skor lebih tinggi daripada nasabah "no".
+hitung_auc <- function(prob, aktual_yes) {
+  n1 <- sum(aktual_yes); n0 <- sum(!aktual_yes)
+  (sum(rank(prob)[aktual_yes]) - n1 * (n1 + 1) / 2) / (n1 * n0)
+}
+find_best_threshold <- function(prob, aktual_yes, grid = seq(0.05, 0.90, by = 0.01)) {
+  grid[which.max(sapply(grid, function(t) hitung_f1(prob > t, aktual_yes)))]
+}
+evaluasi <- function(prob, actual, threshold, nama) {
+  pred <- factor(ifelse(prob > threshold, "yes", "no"), levels = levels(actual))
+  cm <- confusionMatrix(pred, actual, positive = "yes")
+  data.frame(Model = nama, Threshold = threshold,
+             Accuracy = cm$overall[["Accuracy"]], Precision = cm$byClass[["Pos Pred Value"]],
+             Recall = cm$byClass[["Sensitivity"]], F1_Score = hitung_f1(pred == "yes", actual == "yes"),
+             ROC_AUC = hitung_auc(prob, actual == "yes"))
 }
 
-# Prediksi di data validasi
-pred_rf  <- predict(model_rf,  newdata = val_sc)
-pred_svm <- predict(model_svm, newdata = val_sc)
-pred_ann <- factor(
-  predict(model_ann, newdata = val_sc, type = "class"),
-  levels = levels(val_sc$y)
-)
+thr <- sapply(prob_val, find_best_threshold, aktual_yes = val_sc$y == "yes")
+hasil_val <- do.call(rbind, lapply(names(thr), function(m) evaluasi(prob_val[[m]], val_sc$y, thr[[m]], m)))
+hasil_val <- hasil_val[order(-hasil_val$F1_Score), ]
+knitr::kable(hasil_val, digits = 4, row.names = FALSE, caption = "Data validasi")
 
-# Tabel komparatif
-hasil_eval <- rbind(
-  eval_model(pred_rf,  val_sc$y, "Random Forest"),
-  eval_model(pred_svm, val_sc$y, "SVM"),
-  eval_model(pred_ann, val_sc$y, "ANN")
-)
-
-cat("HASIL EVALUASI — THRESHOLD DEFAULT (0.5)\n")
-print(hasil_eval, row.names = FALSE)
+model_terpilih <- hasil_val$Model[1]
+runner_up <- hasil_val$Model[2]
+cat("Model terpilih:", model_terpilih, "| Threshold:", thr[[model_terpilih]], "\n")
 ```
 
-## Evaluasi dengan Kalibrasi Threshold
+## Evaluasi Akhir (Data Uji)
+
+Model dan threshold sudah dikunci, lalu dinilai sekali di data uji. Model lain ditampilkan sebagai pembanding, termasuk hasilnya pada threshold default 0,5.
+
 ```{r}
-# Ambil probabilitas prediksi dari setiap model
-prob_rf_val  <- predict(model_rf,  newdata = val_sc, type = "prob")[, "yes"]
-prob_svm_raw <- predict(model_svm, newdata = val_sc, probability = TRUE)
-prob_svm_val <- attr(prob_svm_raw, "probabilities")[, "yes"]
-prob_ann_val <- as.numeric(predict(model_ann, newdata = val_sc, type = "raw"))
+hasil_uji <- do.call(rbind, lapply(hasil_val$Model, function(m) rbind(
+  evaluasi(prob_uji[[m]], uji_sc$y, thr[[m]], m),
+  evaluasi(prob_uji[[m]], uji_sc$y, 0.5, paste(m, "(default)")))))
+knitr::kable(hasil_uji, digits = 4, row.names = FALSE, caption = "Data uji")
 
-# Fungsi cari threshold optimal berdasarkan F1-Score tertinggi
-find_best_threshold <- function(probs, actual, grid = seq(0.10, 0.90, by = 0.01)) {
-  f1_vals <- sapply(grid, function(t) {
-    pred_t <- factor(ifelse(probs > t, "yes", "no"), levels = levels(actual))
-    tryCatch(
-      F1_Score(y_pred = pred_t, y_true = actual, positive = "yes"),
-      error = function(e) 0
-    )
-  })
-  list(threshold = grid[which.max(f1_vals)],
-       f1        = round(max(f1_vals), 4))
-}
+akhir <- hasil_uji[hasil_uji$Model == model_terpilih, ]
 
-best_rf  <- find_best_threshold(prob_rf_val,  val_sc$y)
-best_svm <- find_best_threshold(prob_svm_val, val_sc$y)
-best_ann <- find_best_threshold(prob_ann_val, val_sc$y)
-
-cat("Random Forest — Threshold:", best_rf$threshold,  "| F1:", best_rf$f1,  "\n")
-cat("SVM           — Threshold:", best_svm$threshold, "| F1:", best_svm$f1, "\n")
-cat("ANN           — Threshold:", best_ann$threshold, "| F1:", best_ann$f1, "\n")
+# Bootstrap berpasangan untuk interval F1 dan selisihnya dengan peringkat kedua.
+set.seed(123)
+yes_uji <- uji_sc$y == "yes"
+pred_a <- prob_uji[[model_terpilih]] > thr[[model_terpilih]]
+pred_b <- prob_uji[[runner_up]] > thr[[runner_up]]
+boot <- replicate(2000, {
+  i <- sample.int(length(yes_uji), replace = TRUE)
+  a <- hitung_f1(pred_a[i], yes_uji[i])
+  c(a, a - hitung_f1(pred_b[i], yes_uji[i]))
+})
+ci <- apply(boot, 1, quantile, c(.025, .975))
 ```
 
-## Evaluasi Perbandingan Sebelum vs Sesudah Kalibrasi
+## Confusion Matrix Model Terpilih (Data Uji)
 ```{r}
-eval_with_threshold <- function(probs, actual, threshold, nama) {
-  pred <- factor(ifelse(probs > threshold, "yes", "no"), levels = levels(actual))
-  cm   <- confusionMatrix(pred, actual, positive = "yes")
-  f1   <- F1_Score(y_pred = pred, y_true = actual, positive = "yes")
-  data.frame(
-    Model     = nama,
-    Threshold = threshold,
-    Accuracy  = round(cm$overall["Accuracy"],       4),
-    Precision = round(cm$byClass["Pos Pred Value"], 4),
-    Recall    = round(cm$byClass["Sensitivity"],    4),
-    F1_Score  = round(f1, 4),
-    row.names = NULL
-  )
-}
-
-hasil_kalibrasi <- rbind(
-  eval_with_threshold(prob_rf_val,  val_sc$y, best_rf$threshold,  "Random Forest (Kalibrasi)"),
-  eval_with_threshold(prob_svm_val, val_sc$y, best_svm$threshold, "SVM (Kalibrasi)"),
-  eval_with_threshold(prob_ann_val, val_sc$y, best_ann$threshold, "ANN (Kalibrasi)")
-)
-cat("HASIL EVALUASI SETELAH KALIBRASI THRESHOLD\n")
-print(hasil_kalibrasi, row.names = FALSE)
-```
-
-## Confusion Matrix Model Terbaik
-```{r}
-# ANN adalah model terbaik berdasarkan F1-Score setelah kalibrasi
-pred_ann_best <- factor(
-  ifelse(prob_ann_val > best_ann$threshold, "yes", "no"),
-  levels = levels(val_sc$y)
-)
-
-cat("CONFUSION MATRIX — ANN (Model Terbaik)\n")
-print(confusionMatrix(pred_ann_best, val_sc$y, positive = "yes"))
+pred_uji <- factor(ifelse(pred_a, "yes", "no"), levels = levels(uji_sc$y))
+print(confusionMatrix(pred_uji, uji_sc$y, positive = "yes"))
 ```
 
 ## Variable Importance
@@ -360,35 +326,21 @@ varImpPlot(model_rf,
            col  = "steelblue")
 ```
 
-# Pemilihan Model Terbaik
-```{r}
-# Tabel perbandingan lengkap
-tabel_final <- data.frame(
-  Model     = c("Random Forest", "SVM", "ANN",
-                "Random Forest (Kalibrasi)", "SVM (Kalibrasi)", "ANN (Kalibrasi)"),
-  Threshold = c(0.50, 0.50, 0.50,
-                best_rf$threshold, best_svm$threshold, best_ann$threshold),
-  Accuracy  = c(hasil_eval$Accuracy,  hasil_kalibrasi$Accuracy),
-  Precision = c(hasil_eval$Precision, hasil_kalibrasi$Precision),
-  Recall    = c(hasil_eval$Recall,    hasil_kalibrasi$Recall),
-  F1_Score  = c(hasil_eval$F1_Score,  hasil_kalibrasi$F1_Score)
-)
+# Kesimpulan Pemilihan Model
 
-cat("=== TABEL PERBANDINGAN LENGKAP ===\n")
-print(tabel_final, row.names = FALSE)
-cat("\n★ MODEL TERPILIH : ANN (Kalibrasi) dengan Threshold", best_ann$threshold, "\n")
-cat("  F1-Score        :", best_ann$f1, "\n")
-cat("  Alasan          : F1-Score tertinggi setelah kalibrasi threshold,\n")
-cat("                    unggul tipis dari Random Forest (0.4977 vs 0.4948).\n")
-```
+Model terpilih adalah **`r model_terpilih`** dengan threshold `r thr[[model_terpilih]]`. Di data uji, F1-nya **`r sprintf("%.3f", akhir$F1_Score)`** (interval bootstrap 95%: `r sprintf("%.3f sampai %.3f", ci[1, 1], ci[2, 1])`), dengan precision `r sprintf("%.1f%%", 100 * akhir$Precision)` dan recall `r sprintf("%.1f%%", 100 * akhir$Recall)`.
+
+Selisih F1 dengan `r runner_up` memiliki interval `r sprintf("%.3f sampai %.3f", ci[1, 2], ci[2, 2])`. `r if (ci[1, 2] > 0 || ci[2, 2] < 0) "Interval ini tidak memuat nol." else "Interval ini memuat nol, jadi keunggulan model terpilih belum bisa dibedakan dari kebetulan."`
+
+Sebagai pembanding, menebak "no" untuk semua nasabah menghasilkan akurasi `r sprintf("%.1f%%", 100 * mean(!yes_uji))`, sehingga akurasi saja tidak cukup untuk menilai model ini.
 
 # Prediksi pada Dataset B & Submission
 ```{r}
-# Prediksi probabilitas pada Dataset B menggunakan model terbaik (ANN)
-prob_test_final <- as.numeric(predict(model_ann, newdata = test_sc, type = "raw"))
+# Prediksi probabilitas pada Dataset B menggunakan model terpilih
+prob_test_final <- prediksi_prob[[model_terpilih]](test_sc)
 # Terapkan threshold optimal
 prediksi_final <- factor(
-  ifelse(prob_test_final > best_ann$threshold, "yes", "no"),
+  ifelse(prob_test_final > thr[[model_terpilih]], "yes", "no"),
   levels = c("no", "yes")
 )
 # Distribusi hasil prediksi
@@ -403,9 +355,9 @@ hist(prob_test_final,
      xlab   = "P(yes)",
      col    = "steelblue",
      border = "white")
-abline(v = best_rf$threshold, col = "red", lwd = 2, lty = 2)
+abline(v = thr[[model_terpilih]], col = "red", lwd = 2, lty = 2)
 legend("topright",
-       legend = paste("Threshold =", best_rf$threshold),
+       legend = paste("Threshold =", thr[[model_terpilih]]),
        col = "red", lty = 2, lwd = 2)
 # Buat dataframe submission
 hasil_submission <- data.frame(
@@ -444,4 +396,9 @@ cat("Dataset A:\n"); print(round(prop.table(table(data_train$is_contacted_before
 cat("Dataset B:\n"); print(round(prop.table(table(dataset_B$is_contacted_before)), 3))
 ```
 
-Kesimpulan Covariate Shift: Dataset B memiliki proporsi poutcome = success (~9.8%) dan is_contacted_before = yes (~10.5%) yang masing-masing 2.6x lebih tinggi dibanding Dataset A. Kedua variabel ini adalah prediktor terkuat dalam model. Hal ini menyebabkan proporsi prediksi "yes" pada Dataset B lebih tinggi dari Dataset A.
+**Kesimpulan covariate shift:** Di Dataset B, proporsi `poutcome = success` adalah `r sprintf("%.1f%%", 100 * mean(dataset_B$poutcome == "success"))` dan `is_contacted_before = yes` adalah `r sprintf("%.1f%%", 100 * mean(dataset_B$is_contacted_before == "yes"))`, sekitar `r sprintf("%.1f", mean(dataset_B$poutcome == "success") / mean(data_train$poutcome == "success"))` kali lipat data latih. Hal ini ikut menaikkan proporsi prediksi "yes" di Dataset B.
+
+# Keterbatasan
+
+- **Dataset B tidak independen dari Dataset A.** Sebanyak `r baris_beririsan` dari `r nrow(dataset_B)` baris B memiliki nilai fitur yang sama persis dengan baris di A. Skor di Dataset B karena itu bisa lebih tinggi daripada performa pada nasabah yang benar-benar baru.
+- **Pembagian data bersifat acak**, bukan menurut waktu. Kondisi ekonomi berubah dari 2008 ke 2010, sehingga performa pada periode mendatang bisa berbeda.
